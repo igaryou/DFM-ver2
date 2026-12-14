@@ -1,0 +1,21 @@
+# Continue the ECLD weight=0.2 experiment from its latest completed epoch.
+extends: joint_256x512_800ep_resume499_align_weight_0.1.yaml
+
+experiment:
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/base_256x512_800ep_align_0.1_ecld_0.2
+
+checkpoint:
+  resume: /home/igarashi_25/DFM/results/cityscapes/original/base_256x512_800ep_align_0.1_ecld_0.2/latest.pt
+  init_from: null
+  weights_from: null
+
+source:
+  supervision:
+    weight: 0.1
+
+loss:
+  consistency:
+    weight: 0.2
+
+# Keep the original total of 800 epochs and all loss schedules.
+# Resume restores model, source, optimizer, scheduler, and training progress.

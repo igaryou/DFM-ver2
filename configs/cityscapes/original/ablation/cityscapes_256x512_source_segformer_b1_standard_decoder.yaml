@@ -1,0 +1,12 @@
+extends: _base_align01.yaml
+
+experiment:
+  name: cityscapes_exp1_source_segformer_b1_standard_decoder
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/ablation/exp1_source_segformer_b1_standard_decoder
+
+source:
+  segformer_decoder: standard
+
+wandb:
+  name: cityscapes-exp1-source-segformer-b1-standard-decoder
+  tags: [cityscapes, lightweight-ablation, exp1]

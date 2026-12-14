@@ -1,0 +1,32 @@
+# Continue the align_weight_0.1 experiment from 499 completed epochs.
+extends: ../_base_/cityscapes_256x512_800ep_rrdb_ver2.yaml
+
+experiment:
+  name: cityscapes_rrdb_esd_resume499_align_weight_0.1
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/base_256x512_800ep_align_0.1_esd
+
+checkpoint:
+  resume: /home/igarashi_25/DFM/results/cityscapes/original/base_256x512_800ep_ver5_align_weight_0.1/epoch_0499.pt
+  init_from: null
+  weights_from: null
+
+source:
+  supervision:
+    # Actual loss_align coefficient in the saved experiment config.
+    weight: 0.1
+
+loss:
+  consistency:
+    type: esd
+    # ESD loss coefficient after warmup; edit this value for weight comparisons.
+    weight: 0.5
+    precision:
+      # ESD uses JVP; PSD's null setting cannot be retained.
+      jvp_dtype: bf16
+
+# Inherit the original total 800 epochs, optimizer/scheduler, align active
+# epochs [400, 800), and consistency start 499 / warmup 50 / max_weight 1.0.
+# Resume restores optimizer/scheduler state and starts displayed epoch 500.
+wandb:
+  name: cityscapes-rrdb-esd-resume499-align-weight-0.1
+  tags: [cityscapes, rrdb, joint, esd, resume499, align-weight-0.1, 800ep]

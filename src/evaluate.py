@@ -36,6 +36,32 @@ from utils import autocast_context, init_wandb, seed_everything
 from visualization import save_prediction, save_source_noise_diagnostics
 
 
+def evaluation_output_dir(config: dict, checkpoint_path: str | Path) -> Path:
+    cfg = config["evaluation"]["cfg"]
+    cfg_suffix = f"cfg_on_w{cfg['guidance_scale']:g}" if cfg["enabled"] else "cfg_off"
+    source = config["source"]
+    std_directory = source["prior_type"]
+    if (
+        source["prior_type"] == "image_gaussian"
+        and not source["learned_logvar"]
+        and source["fixed_std"] is not None
+    ):
+        # repr preserves distinct float values rather than rounding to 6 digits.
+        std_directory = repr(float(source["fixed_std"]))
+    elif source["prior_type"] == "image_gaussian" and source["learned_logvar"]:
+        std_directory = "learned_std"
+    elif source["prior_type"] == "gaussian":
+        std_directory = repr(float(source["prior_noise_std"]))
+    return (
+        Path(config["experiment"]["output_dir"])
+        / "eval"
+        / std_directory
+        / str(config["evaluation"]["num_samples"])
+        / str(config["evaluation"]["num_steps"])
+        / f"{Path(checkpoint_path).stem}_{cfg_suffix}"
+    )
+
+
 @torch.no_grad()
 def evaluate(config: dict, checkpoint_path: str | Path) -> dict:
     context = setup_distributed(config)
@@ -145,17 +171,8 @@ def evaluate(config: dict, checkpoint_path: str | Path) -> dict:
             LIDCStochasticMetrics(stochastic_counts, device=device)
             if stochastic_counts else None
         )
-        checkpoint_stem = Path(checkpoint_path).stem
         cfg_evaluation = config["evaluation"]["cfg"]
-        cfg_suffix = (
-            f"cfg_on_w{cfg_evaluation['guidance_scale']:g}"
-            if cfg_evaluation["enabled"] else "cfg_off"
-        )
-        output_dir = (
-            Path(config["experiment"]["output_dir"])
-            / f"evaluation_{checkpoint_stem}_{cfg_suffix}_"
-            f"{config['evaluation']['num_steps']}steps"
-        )
+        output_dir = evaluation_output_dir(config, checkpoint_path)
         if context.is_main_process:
             output_dir.mkdir(parents=True, exist_ok=True)
         barrier(context)
@@ -338,6 +355,8 @@ def evaluate(config: dict, checkpoint_path: str | Path) -> dict:
             "cfg_enabled": bool(cfg_evaluation["enabled"]),
             "guidance_scale": float(cfg_evaluation["guidance_scale"]),
             "aggregation": config["evaluation"]["aggregation"],
+            "source_fixed_std": config["source"]["fixed_std"],
+            "source_learned_logvar": bool(config["source"]["learned_logvar"]),
         })
         if context.is_main_process:
             with (output_dir / "metrics.json").open(

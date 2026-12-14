@@ -152,6 +152,9 @@ source:
   supervision:
     type: align          # align | cross_entropy | none
     weight: 0.15
+    active_epochs:       # zero-based half-open interval [start, end)
+      start: 300
+      end: 800
 ```
 
 `align`はstate `mu`をfull resolutionへbilinear拡大して既存のnormalized
@@ -160,6 +163,12 @@ integer GT classに対する`gather`から数学的に等価な値を求めま�
 `cross_entropy`は`mu`をraw logitsとしてfull resolution
 へ拡大し、softmaxせずCEへ渡します。旧`use_loss_align/align_weight`だけを持つ
 configもload時に新形式へ変換されます。
+
+`active_epochs`を省略すると全epochで有効です。`start: 0, end: 800`なら
+800 epoch学習の全期間、`start: 0, end: 400`ならepoch 0〜399、
+`start: 300, end: 800`ならepoch 300〜799だけsource supervisionを計算して
+最適化します。範囲外ではloss weightを0にするだけでなく、Align/CEの計算自体を
+スキップします。終端を設けない場合は`end: null`を指定できます。
 
 ### Image-conditioned simplex source
 

@@ -1,0 +1,13 @@
+# Use the original 800-epoch recipe for joint training from epoch 1.
+extends: ../_base_/cityscapes_256x512_800ep_rrdb_ver2.yaml
+
+# The architecture variants start at epoch 1 with fresh optimizer state.
+checkpoint:
+  resume: null
+  init_from: null
+  weights_from: null
+
+source:
+  checkpoint: null
+  supervision:
+    weight: 0.1

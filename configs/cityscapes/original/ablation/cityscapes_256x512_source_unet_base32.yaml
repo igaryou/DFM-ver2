@@ -1,0 +1,34 @@
+extends: _base_align01.yaml
+
+experiment:
+  name: cityscapes_exp2_source_unet_base32
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/ablation/exp2_source_unet_base32
+
+# 下記の初期設定での形状（Cityscapes 256×512、C × H × W）
+# 入力: RGB 3 × 256 × 512 → 3×3 Conv
+#
+# 段  Encoder（下り）    Decoder（上り）    スキップ
+# 1   32 × 256 × 512     32 × 256 × 512      Encoder 1 → Decoder 1
+# 2   64 × 128 × 256     64 × 128 × 256      Encoder 2 → Decoder 2
+# 3  128 ×  64 × 128    128 ×  64 × 128      Encoder 3 → Decoder 3
+# 4  256 ×  32 ×  64    —                   ボトルネック
+#
+# 各段にResBlock 1個（GroupNorm → SiLU → 3×3 Conv を2回、残差加算）。
+# 下り: 段間をstride 2の3×3 Convで縮小。
+# 上り: 双線形補間 → 1×1 Convで幅を調整 → Encoderの特徴を加算 → ResBlock。
+# 出力: 1×1 Conv → 平均 μ (20 × 256 × 512) → 固定σ=1のGaussianから初期状態 x0 を生成。
+# このSourceはRGBだけを受け取る。時刻や生成途中の状態はDFM本体の入力。
+source:
+  backbone: unet
+  unet_variant: lightweight  # LightweightSourceUNetを選択
+  pretrained: false         # Sourceをランダム初期化
+  lightweight_unet:
+    base_channels: 32
+    channel_mults: [1, 2, 4, 8]  # 浅い段 → ボトルネック。要素数がEncoderの段数。
+    encoder_res_blocks: [1, 1, 1, 1]  # 浅い段 → ボトルネック
+    decoder_res_blocks: [1, 1, 1]     # 深い段 → 浅い段。ボトルネックを除く。
+    # ResBlock数は全段共通なら整数（例: 1）でも指定できる。0でその段のResBlockを省略。
+
+wandb:
+  name: cityscapes-exp2-source-unet-base32
+  tags: [cityscapes, lightweight-ablation, exp2]

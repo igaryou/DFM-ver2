@@ -1,0 +1,13 @@
+extends: _base_align01.yaml
+
+experiment:
+  name: cityscapes_exp3_image_encoder_rrdb_c64_g32_b3
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/ablation/exp3_image_encoder_rrdb_c64_g32_b3
+
+model:
+  image_encoder:
+    base_channels: 64
+
+wandb:
+  name: cityscapes-exp3-image-encoder-rrdb-c64-g32-b3
+  tags: [cityscapes, lightweight-ablation, exp3]

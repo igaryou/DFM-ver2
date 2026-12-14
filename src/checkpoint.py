@@ -10,6 +10,8 @@ from typing import Any
 import torch
 from torch.nn.parallel import DistributedDataParallel
 
+from config import lightweight_unet_settings, source_dfm_unet_settings
+
 
 SCHEDULER_STEP_UNIT = "epoch"
 SCHEDULER_VERSION = 2
@@ -26,6 +28,7 @@ class TrainingState:
     best_flow_miou: float = float("-inf")
     current_stage: str | None = None
     stage_local_progress: int = 0
+    best_selection: dict | None = None
 
 
 def model_signature(config: dict) -> dict[str, Any]:
@@ -35,6 +38,11 @@ def model_signature(config: dict) -> dict[str, Any]:
     # defaults are omitted so old Stage-1 checkpoints still compare identically.
     if image_encoder is not None and image_encoder.get("type") == "rrdb":
         model_config.pop("image_encoder")
+        base_channels = image_encoder.get("base_channels")
+        if base_channels is not None and base_channels != model_config["fusion_channels"]:
+            model_config["image_encoder"] = {"type": "rrdb", "base_channels": base_channels}
+    elif image_encoder is not None and image_encoder.get("base_channels") is None:
+        image_encoder.pop("base_channels", None)
     if model_config.get("endpoint", {}).get("type") == "unet":
         model_config.pop("endpoint")
     source_keys = [
@@ -60,6 +68,22 @@ def model_signature(config: dict) -> dict[str, Any]:
     decoder_type = config["source"].get("segformer_decoder", "custom")
     if decoder_type != "custom":
         source_signature["segformer_decoder"] = decoder_type
+    unet_variant = config["source"].get("unet_variant", "legacy")
+    if unet_variant == "lightweight":
+        source_signature["unet_variant"] = unet_variant
+        settings = lightweight_unet_settings(config["source"])
+        # Equivalent old/new configs must match the signature written before
+        # topology was configurable.
+        source_signature["decoder_channels"] = settings["base_channels"]
+        default_topology = lightweight_unet_settings(
+            {"decoder_channels": settings["base_channels"]}
+        )
+        if settings != default_topology:
+            source_signature["lightweight_unet"] = settings
+    elif unet_variant == "dfm_unet":
+        source_signature["unet_variant"] = unet_variant
+        source_signature["dfm_unet"] = source_dfm_unet_settings(config["source"])
+        source_signature.pop("decoder_channels")
     variance_mode = config["source"].get("variance_mode", "channelwise")
     if variance_mode != "channelwise":
         source_signature["variance_mode"] = variance_mode
@@ -78,12 +102,27 @@ def model_signature(config: dict) -> dict[str, Any]:
     }
     if config.get("cfg", {}).get("enabled", False):
         cfg = config["cfg"]
+        uncond_image_signature = copy.deepcopy(cfg["uncond_image"])
+        if uncond_image_signature.get("init", "zeros") == "zeros":
+            uncond_image_signature.pop("init_std", None)
+        if uncond_image_signature["projection"]["type"] != "rrdb":
+            uncond_image_signature.pop("share_image_encoder", None)
         signature["cfg"] = {
             "enabled": True,
+            "method": cfg.get("method", "standard"),
             "uncond_source": copy.deepcopy(cfg["uncond_source"]),
-            "uncond_image": copy.deepcopy(cfg["uncond_image"]),
+            "uncond_image": uncond_image_signature,
         }
     return signature
+
+
+def _normalized_model_signature(signature: dict) -> dict:
+    """Add post-legacy defaults before comparing architecture signatures."""
+    normalized = copy.deepcopy(signature)
+    cfg = normalized.get("cfg")
+    if isinstance(cfg, dict) and cfg.get("enabled", False):
+        cfg.setdefault("method", "standard")
+    return normalized
 
 
 def validate_cfg_checkpoint(
@@ -94,16 +133,72 @@ def validate_cfg_checkpoint(
         return
     model_state = _without_module_prefix(checkpoint.get("model") or {})
     source_state = _without_module_prefix(checkpoint.get("source_model") or {})
+    cfg_method = config["cfg"].get("method", "standard")
+    saved_config = checkpoint.get("config")
+    if isinstance(saved_config, dict) and saved_config.get("cfg", {}).get(
+        "enabled", False
+    ):
+        saved_method = saved_config["cfg"].get("method", "standard")
+        if saved_method != cfg_method:
+            raise RuntimeError(
+                "CFG method mismatch: "
+                f"checkpoint uses {saved_method}, but the current model "
+                f"requires {cfg_method} ({path})"
+            )
     missing = []
     if "pos_UNet" not in model_state:
         missing.append("model.pos_UNet")
-    for key in (
+    projection_keys = (
         "uncond_image_projection.weight", "uncond_image_projection.bias"
-    ):
-        if key not in model_state:
-            missing.append(f"model.{key}")
-    if "pos_source" not in source_state:
-        missing.append("source_model.pos_source")
+    )
+    present_projection_keys = [key for key in projection_keys if key in model_state]
+    projection_type = config["cfg"]["uncond_image"]["projection"].get(
+        "type", "conv1x1"
+    )
+    if projection_type == "conv1x1":
+        missing_projection_keys = [
+            key for key in projection_keys if key not in model_state
+        ]
+        if missing_projection_keys and "pos_UNet" in model_state:
+            raise RuntimeError(
+                "CFG projection mismatch: checkpoint uses identity, but the "
+                f"current model requires conv1x1 ({path})"
+            )
+        missing.extend(f"model.{key}" for key in missing_projection_keys)
+    elif projection_type == "identity":
+        if present_projection_keys:
+            raise RuntimeError(
+                "CFG projection mismatch: checkpoint uses conv1x1, but the "
+                f"current model requires identity ({path})"
+            )
+    elif projection_type == "rrdb":
+        shared = config["cfg"]["uncond_image"].get("share_image_encoder", False)
+        has_rrdb = any(key.startswith("uncond_image_projection.first.") for key in model_state)
+        if present_projection_keys or has_rrdb == shared:
+            raise RuntimeError(
+                f"CFG RRDB projection mismatch (share_image_encoder={shared}): {path}"
+            )
+        saved_uncond = (saved_config or {}).get("cfg", {}).get("uncond_image", {})
+        if saved_uncond and saved_uncond.get("projection", {}).get("type") != "rrdb":
+            raise RuntimeError(f"CFG projection mismatch: checkpoint does not use RRDB ({path})")
+    else:  # Config validation normally rejects this before checkpoint loading.
+        raise ValueError(f"Unsupported CFG projection: {projection_type}")
+    if cfg_method == "standard":
+        if "pos_source" not in source_state:
+            if "pos_UNet" in model_state:
+                raise RuntimeError(
+                    "CFG method mismatch: checkpoint uses crossflow, but the "
+                    f"current model requires standard ({path})"
+                )
+            missing.append("source_model.pos_source")
+    elif cfg_method == "crossflow":
+        if "pos_source" in source_state:
+            raise RuntimeError(
+                "CFG method mismatch: checkpoint uses standard, but the "
+                f"current model requires crossflow ({path})"
+            )
+    else:  # Config validation normally rejects this before checkpoint loading.
+        raise ValueError(f"Unsupported CFG method: {cfg_method}")
     if missing:
         raise RuntimeError(
             "CFG-enabled loading requires learned unconditional parameters, but "
@@ -327,8 +422,8 @@ def _validate_stage2_init_checkpoint(
             ) from exc
     # Source CE schedule position is training state, not architecture. Stage 2
     # init intentionally translates it from global epochs 150..200 to 0..50.
-    comparable_saved = copy.deepcopy(saved_signature)
-    comparable_current = copy.deepcopy(current_signature)
+    comparable_saved = _normalized_model_signature(saved_signature)
+    comparable_current = _normalized_model_signature(current_signature)
     for signature in (comparable_saved, comparable_current):
         supervision = signature.get("source", {}).get("supervision")
         if isinstance(supervision, dict):
@@ -373,7 +468,9 @@ def _validate_weights_checkpoint(
                 f"Weights-only checkpoint has no usable model signature: {path}"
             ) from exc
     current_signature = model_signature(config)
-    if saved_signature != current_signature:
+    comparable_saved = _normalized_model_signature(saved_signature)
+    comparable_current = _normalized_model_signature(current_signature)
+    if comparable_saved != comparable_current:
         raise RuntimeError(
             "Weights-only checkpoint is incompatible with the current model/source "
             f"configuration; saved={saved_signature}; current={current_signature}"
@@ -821,6 +918,7 @@ def initialize_or_resume(
         saved_stage = checkpoint.get("current_stage")
         return TrainingState(
             start_epoch=int(checkpoint["epoch"]),
+            best_selection=copy.deepcopy(metrics.get("best_selection")),
             global_step=int(checkpoint["global_step"]),
             micro_step=int(checkpoint.get("micro_step", 0)),
             best_miou=legacy_best,

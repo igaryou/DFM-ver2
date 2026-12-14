@@ -1,0 +1,22 @@
+extends: joint_crossflow_cfg_256x512_800ep.yaml
+
+experiment:
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/crossflow_cfg_align_rrdb_noshare_256x512_800ep_align_0.3
+
+checkpoint:
+  resume: /home/igarashi_25/DFM/results/cityscapes/original/crossflow_cfg_align_rrdb_noshare_256x512_800ep/epoch_0400.pt
+  init_from: null
+  weights_from: null
+  load_optimizer: true
+  load_scheduler: true
+
+source:
+  supervision:
+    weight: 0.30
+
+cfg:
+  uncond_image:
+    share_image_encoder: false
+
+wandb:
+  name: crossflow-cfg-rrdb-resume400-align-ablation

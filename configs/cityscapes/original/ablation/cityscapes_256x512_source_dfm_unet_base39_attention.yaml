@@ -1,0 +1,24 @@
+extends: _base_align01.yaml
+
+experiment:
+  name: cityscapes_exp2_source_dfm_unet_base39_attention
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/ablation/exp2_source_dfm_unet_base39_attention
+
+# Source単体で13,606,808パラメータ。比較対象のSegFormer B1＋標準Decoderは13,682,388。
+# Encoder幅: 39 → 78 → 156 → 156 → 312。
+# 4ヘッドのSelf-Attentionは従来どおり最深段（256×512入力で16×32）。
+source:
+  backbone: unet
+  unet_variant: dfm_unet
+  pretrained: false
+  dfm_unet:
+    base_channels: 39
+    channel_mults: [1, 2, 4, 4, 8]
+    num_res_blocks: 1
+    attention_levels: [3,4]
+    num_heads: 4
+    dropout: 0.0
+
+wandb:
+  name: cityscapes-exp2-source-dfm-unet-base39-attention
+  tags: [cityscapes, lightweight-ablation, exp2, attention, segformer-b1-size]

@@ -25,6 +25,11 @@ source:
     weight: 0.15
     include_void: false
 
+training:
+  # Numbered checkpoints follow validation_epochs instead of a fixed interval.
+  checkpoint_interval_epochs: 0
+  checkpoint_interval_steps: null
+
 loss:
   primary:
     type: diagonal_ce
@@ -45,6 +50,16 @@ loss:
 evaluation:
   stochastic_num_samples: [16, 32]
   aggregation: probability_mean
+
+checkpoint:
+  # Save epoch_NNNN.pt/latest.pt/best.pt only at training.validation_epochs.
+  save_only_validation_epochs: true
+  selection:
+    # GED^2 estimated with 32 samples: lower is better.
+    # Only displayed epochs strictly greater than 599 may become best.pt.
+    metric: ged32
+    mode: min
+    after_epoch: 599
 
 wandb:
   name: dfm-joint-psd-lidc-base

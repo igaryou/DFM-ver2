@@ -19,6 +19,7 @@ from discrete_flow_maps import (
     path_coefficient,
     path_derivative,
     sample_prior,
+    source_supervision_active,
     source_supervision_schedule,
 )
 from source_model import build_source_model
@@ -95,6 +96,82 @@ def test_fixed_schedule_is_legacy_weight_and_microbatches_do_not_advance():
     assert repeated == pytest.approx([2.3] * 4)
     # Resume needs no private scheduler state: restored global_step is sufficient.
     assert source_supervision_schedule(scheduled, 12000)[0] == pytest.approx(0.9)
+
+
+@pytest.mark.parametrize(
+    ("epoch", "expected"),
+    [(0, False), (299, False), (300, True), (799, True), (800, False)],
+)
+def test_source_supervision_active_epochs_are_half_open(epoch: int, expected: bool):
+    supervision = {"active_epochs": {"start": 300, "end": 800}}
+    assert source_supervision_active(supervision, epoch) is expected
+
+
+def test_source_supervision_active_epochs_can_be_set_by_cli():
+    config = load_config(BASE_CONFIG, [
+        "source.supervision.active_epochs.start=300",
+        "source.supervision.active_epochs.end=800",
+    ])
+    assert config["source"]["supervision"]["active_epochs"] == {
+        "start": 300,
+        "end": 800,
+    }
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        (["source.supervision.active_epochs.start=-1"], "start must be"),
+        (
+            [
+                "source.supervision.active_epochs.start=400",
+                "source.supervision.active_epochs.end=400",
+            ],
+            "end must be",
+        ),
+    ],
+)
+def test_source_supervision_active_epochs_validation(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        load_config(BASE_CONFIG, overrides)
+
+
+def test_align_is_not_computed_outside_active_epochs(monkeypatch):
+    image = torch.zeros(1, 3, 8, 12)
+    target = torch.zeros(1, 8, 12, dtype=torch.long)
+    targets = prepare_state_targets(
+        target,
+        num_classes=4,
+        state_size=(2, 3),
+        ignore_index=3,
+        mask_pixel_losses=True,
+    )
+    config = _sampling_config(freeze=False)
+    config["source"]["supervision"].update({
+        "type": "align",
+        "active_epochs": {"start": 300, "end": 800},
+    })
+
+    def alignment_must_not_run(*args, **kwargs):
+        raise AssertionError("alignment loss was evaluated outside its epoch range")
+
+    monkeypatch.setattr(
+        "discrete_flow_maps.source_alignment_map_from_indices",
+        alignment_must_not_run,
+    )
+    _, stats = sample_prior(
+        config,
+        image,
+        targets.one_hot_state,
+        _TinySource(),
+        target_full=target,
+        valid_mask_full=targets.valid_mask_full,
+        epoch_index=299,
+    )
+
+    assert stats["source_supervision_active"] == 0
+    assert stats["loss_source_align"] == 0
+    assert stats["weighted_source_supervision"] == 0
 
 
 def test_linear_source_ce_schedule_can_be_set_entirely_by_cli():
@@ -273,6 +350,10 @@ def test_trainable_align_uses_source_supervision_schedule():
     )
     config = _sampling_config(freeze=False)
     config["source"]["supervision"]["type"] = "align"
+    config["source"]["supervision"]["active_epochs"] = {
+        "start": 300,
+        "end": 800,
+    }
     source = _TinySource()
 
     _, stats = sample_prior(
@@ -283,8 +364,10 @@ def test_trainable_align_uses_source_supervision_schedule():
         target_full=target,
         valid_mask_full=targets.valid_mask_full,
         optimizer_step=8000,
+        epoch_index=300,
     )
 
+    assert stats["source_supervision_active"] == 1
     assert stats["loss_source_align"] > 0
     torch.testing.assert_close(
         stats["weighted_source_supervision"],

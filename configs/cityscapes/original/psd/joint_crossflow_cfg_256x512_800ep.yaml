@@ -1,0 +1,65 @@
+extends: ../_base_/cityscapes_256x512_800ep_cfg_no_align.yaml
+
+experiment:
+  name: dfm_cityscapes_crossflow_cfg_256x512_800ep
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/crossflow_cfg_align_rrdb_noshare_256x512_800ep
+
+dataset:
+  in_channels: 3
+  image_size: [256, 512]
+
+model:
+  state_downsample_factor: 1
+  fusion_channels: 128
+  rrdb_blocks: 3
+  rrdb_growth_channels: 32
+  image_encoder:
+    type: rrdb
+    pretrained: false
+    freeze: false
+  endpoint:
+    type: unet
+
+source:
+  prior_type: image_gaussian
+  fixed_std: 1.0
+  learned_logvar: false
+  detach_from_flow: false
+  use_loss_align: true
+  align_weight: 0.10
+  supervision:
+    type: align
+    weight: 0.10
+    include_void: false
+    active_epochs:
+      start: 399
+      end: 800
+    weight_schedule:
+      type: fixed
+
+cfg:
+  enabled: true
+  method: crossflow
+  dropout_prob: 0.1
+  uncond_image_channels: null
+  uncond_source:
+    enabled: false
+    init: zeros
+  uncond_image:
+    enabled: true
+    channels: 3
+    init: normal
+    init_std: 0.02
+    share_image_encoder: false
+    projection:
+      type: rrdb
+
+wandb:
+  name: crossflow-cfg-rrdb-align010-start400
+
+evaluation:
+  num_steps: 1
+  num_samples: 1
+  cfg:
+    enabled: true
+    guidance_scale: 1.5

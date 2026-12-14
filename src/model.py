@@ -67,7 +67,7 @@ class ImageEncoder(nn.Module):
 
     def __init__(
         self, channels: int, blocks: int, growth: int, downsample_factor: int = 4,
-        in_channels: int = 3,
+        in_channels: int = 3, out_channels: int | None = None,
     ) -> None:
         super().__init__()
         stages = int(math.log2(downsample_factor))
@@ -84,12 +84,19 @@ class ImageEncoder(nn.Module):
         self.body = nn.Sequential(*(RRDB(channels, growth) for _ in range(blocks)))
         self.body_out = nn.Conv2d(channels, channels, 3, padding=1)
         self.out = nn.Conv2d(channels, channels, 3, padding=1)
+        self.output_projection = (
+            nn.Conv2d(channels, out_channels, 1)
+            if out_channels is not None and out_channels != channels else None
+        )
 
     def forward(self, image: torch.Tensor) -> torch.Tensor:
         first = F.leaky_relu(self.first(image), 0.2)
         for layer in self.downsample:
             first = F.leaky_relu(layer(first), 0.2)
-        return self.out(F.leaky_relu(first + self.body_out(self.body(first)), 0.2))
+        output = self.out(F.leaky_relu(first + self.body_out(self.body(first)), 0.2))
+        if self.output_projection is not None:
+            output = self.output_projection(output)
+        return output
 
 
 class StateResidualBlock(nn.Module):
@@ -461,12 +468,14 @@ class TransformerImageEncoder(nn.Module):
 def build_image_encoder(config: dict) -> nn.Module:
     encoder = config.get("image_encoder")
     if encoder is None or encoder.get("type", "rrdb") == "rrdb":
+        base_channels = (encoder or {}).get("base_channels")
         return ImageEncoder(
-            config["fusion_channels"],
+            config["fusion_channels"] if base_channels is None else base_channels,
             config["rrdb_blocks"],
             config["rrdb_growth_channels"],
             config.get("state_downsample_factor", 4),
             config.get("in_channels", 3),
+            out_channels=config["fusion_channels"],
         )
     neck = encoder["neck"]
     return TransformerImageEncoder(
@@ -483,11 +492,13 @@ def build_image_encoder(config: dict) -> nn.Module:
 
 
 class ResidualBlock(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int, time_dim: int, dropout: float):
+    def __init__(self, in_channels: int, out_channels: int, time_dim: int | None, dropout: float):
         super().__init__()
         self.norm1 = group_norm(in_channels)
         self.conv1 = nn.Conv2d(in_channels, out_channels, 3, padding=1)
-        self.time = nn.Sequential(nn.SiLU(), nn.Linear(time_dim, out_channels))
+        self.time = (
+            nn.Sequential(nn.SiLU(), nn.Linear(time_dim, out_channels)) if time_dim is not None else None
+        )
         self.norm2 = group_norm(out_channels)
         self.dropout = nn.Dropout(dropout)
         self.conv2 = nn.Conv2d(out_channels, out_channels, 3, padding=1)
@@ -496,9 +507,10 @@ class ResidualBlock(nn.Module):
             if in_channels != out_channels else nn.Identity()
         )
 
-    def forward(self, inputs: torch.Tensor, time_embedding: torch.Tensor) -> torch.Tensor:
+    def forward(self, inputs: torch.Tensor, time_embedding: torch.Tensor | None) -> torch.Tensor:
         hidden = self.conv1(F.silu(self.norm1(inputs)))
-        hidden = hidden + self.time(time_embedding)[:, :, None, None]
+        if self.time is not None:
+            hidden = hidden + self.time(time_embedding)[:, :, None, None]
         hidden = self.conv2(self.dropout(F.silu(self.norm2(hidden))))
         return hidden + self.skip(inputs)
 
@@ -527,14 +539,14 @@ class AttentionBlock(nn.Module):
 
 class UNetBlock(nn.Module):
     def __init__(
-        self, in_channels: int, out_channels: int, time_dim: int,
+        self, in_channels: int, out_channels: int, time_dim: int | None,
         attention: bool, dropout: float, heads: int,
     ) -> None:
         super().__init__()
         self.residual = ResidualBlock(in_channels, out_channels, time_dim, dropout)
         self.attention = AttentionBlock(out_channels, heads) if attention else nn.Identity()
 
-    def forward(self, inputs: torch.Tensor, time_embedding: torch.Tensor) -> torch.Tensor:
+    def forward(self, inputs: torch.Tensor, time_embedding: torch.Tensor | None) -> torch.Tensor:
         return self.attention(self.residual(inputs, time_embedding))
 
 
@@ -549,19 +561,22 @@ class DFMUNet(nn.Module):
         attention_levels: Iterable[int],
         num_heads: int,
         dropout: float,
-        time_dim: int,
+        time_dim: int | None,
     ) -> None:
         super().__init__()
         channel_mults = tuple(channel_mults)
         attention_levels = set(attention_levels)
-        self.embed_s = nn.Sequential(
-            SinusoidalTimeEmbedding(base_channels), nn.Linear(base_channels, time_dim),
-            nn.SiLU(), nn.Linear(time_dim, time_dim),
-        )
-        self.embed_delta = nn.Sequential(
-            SinusoidalTimeEmbedding(base_channels), nn.Linear(base_channels, time_dim),
-            nn.SiLU(), nn.Linear(time_dim, time_dim),
-        )
+        if time_dim is None:
+            self.embed_s = self.embed_delta = None
+        else:
+            self.embed_s = nn.Sequential(
+                SinusoidalTimeEmbedding(base_channels), nn.Linear(base_channels, time_dim),
+                nn.SiLU(), nn.Linear(time_dim, time_dim),
+            )
+            self.embed_delta = nn.Sequential(
+                SinusoidalTimeEmbedding(base_channels), nn.Linear(base_channels, time_dim),
+                nn.SiLU(), nn.Linear(time_dim, time_dim),
+            )
         self.input = nn.Conv2d(in_channels, base_channels, 3, padding=1)
         self.down_blocks = nn.ModuleList()
         self.downsamples = nn.ModuleList()
@@ -610,8 +625,14 @@ class DFMUNet(nn.Module):
         self.out_norm = group_norm(channels)
         self.out = nn.Conv2d(channels, out_channels, 3, padding=1)
 
-    def forward(self, inputs: torch.Tensor, s: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        time_embedding = self.embed_s(s) + self.embed_delta(t - s)
+    def forward(
+        self, inputs: torch.Tensor, s: torch.Tensor | None = None, t: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        time_embedding = None
+        if self.embed_s is not None:
+            if s is None or t is None:
+                raise ValueError("Time-conditioned DFM U-Net requires both s and t")
+            time_embedding = self.embed_s(s) + self.embed_delta(t - s)
         hidden = self.input(inputs)
         skips = []
         for blocks, downsample in zip(self.down_blocks, self.downsamples):
@@ -692,10 +713,37 @@ class DiscreteFlowMapModel(nn.Module):
             uncond = cfg["uncond_image"]
             uncond_channels = int(uncond["channels"])
             state_size = tuple(int(value) for value in config["state_size"])
-            self.pos_UNet = nn.Parameter(torch.zeros(uncond_channels, *state_size))
-            self.uncond_image_projection = nn.Conv2d(
-                uncond_channels, config["fusion_channels"], 1
+            projection_type = uncond["projection"].get("type", "conv1x1")
+            self.configured_uncond_projection = projection_type
+            self.share_uncond_image_encoder = uncond.get("share_image_encoder", False)
+            embedding_size = (
+                tuple(size * self.state_downsample_factor for size in state_size)
+                if projection_type == "rrdb" else state_size
             )
+            self.pos_UNet = nn.Parameter(torch.zeros(uncond_channels, *embedding_size))
+            if uncond.get("init", "zeros") == "normal":
+                nn.init.normal_(self.pos_UNet, mean=0.0, std=uncond.get("init_std", 0.02))
+            if projection_type == "conv1x1":
+                self.uncond_image_projection = nn.Conv2d(
+                    uncond_channels, config["fusion_channels"], 1
+                )
+            elif projection_type == "identity":
+                if uncond_channels != config["fusion_channels"]:
+                    raise ValueError(
+                        "CFG identity projection requires "
+                        "cfg.uncond_image.channels == model.fusion_channels"
+                    )
+                self.uncond_image_projection = nn.Identity()
+            elif projection_type == "rrdb":
+                # Do not register the shared encoder twice in the state dict.
+                self.uncond_image_projection = (
+                    nn.Identity() if self.share_uncond_image_encoder
+                    else build_image_encoder(config)
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported CFG projection: {projection_type}"
+                )
         self.unet = DFMUNet(
             in_channels=channels,
             out_channels=num_classes,
@@ -726,19 +774,76 @@ class DiscreteFlowMapModel(nn.Module):
         dtype: torch.dtype,
         device: torch.device,
     ) -> torch.Tensor:
-        """Project one learned positional feature, then batch-broadcast it."""
+        """Encode one learned unconditional input, then batch-broadcast it."""
         if not self.cfg_enabled or not hasattr(self, "pos_UNet"):
             raise RuntimeError(
                 "CFG unconditional image feature is unavailable; build the "
                 "model with cfg.enabled=true"
             )
-        feature = self.uncond_image_projection(self.pos_UNet.unsqueeze(0))
+        encoder = (
+            self.image_encoder if getattr(self, "share_uncond_image_encoder", False)
+            else self.uncond_image_projection
+        )
+        feature = encoder(self.pos_UNet.unsqueeze(0))
         if feature.shape[-2:] != spatial_size:
             feature = F.interpolate(
                 feature, size=spatial_size, mode="bilinear", align_corners=False
             )
         feature = feature.to(device=device, dtype=dtype)
         return feature.expand(batch_size, -1, -1, -1)
+
+    def encode_conditioned_image(
+        self, image: torch.Tensor, condition_drop_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Route CFG inputs before RRDB, without evaluating unused branches."""
+        if condition_drop_mask.shape != (image.shape[0],) or condition_drop_mask.dtype != torch.bool:
+            raise ValueError("condition_drop_mask must be boolean with shape [B]")
+        self._last_condition_drop_mask = condition_drop_mask.detach().clone()
+        projection = self.configured_uncond_projection
+        # Preserve the legacy feature-space conditioning path, including the
+        # feature resize semantics when evaluating at a different input size.
+        if projection != "rrdb" or tuple(image.shape[-2:]) != tuple(self.pos_UNet.shape[-2:]):
+            return self.condition_image_feature(self.encode_image(image), condition_drop_mask)
+        if self.share_uncond_image_encoder:
+            inputs = torch.where(
+                condition_drop_mask[:, None, None, None],
+                self.pos_UNet.unsqueeze(0).to(image), image,
+            )
+            feature = self.encode_image(inputs)
+        else:
+            conditional_indices = torch.nonzero(~condition_drop_mask, as_tuple=True)[0]
+            unconditional_indices = torch.nonzero(condition_drop_mask, as_tuple=True)[0]
+            conditional = (
+                self.encode_image(image.index_select(0, conditional_indices))
+                if conditional_indices.numel() else None
+            )
+            unconditional = None
+            if unconditional_indices.numel():
+                unconditional = self.uncond_image_projection(self.pos_UNet.unsqueeze(0))
+                unconditional = unconditional.expand(unconditional_indices.numel(), -1, -1, -1)
+            reference = conditional if conditional is not None else unconditional
+            feature = reference.new_zeros(image.shape[0], *reference.shape[1:])
+            if conditional is not None:
+                feature = feature.index_copy(0, conditional_indices, conditional)
+            if unconditional is not None:
+                feature = feature.index_copy(0, unconditional_indices, unconditional)
+            # Previously torch.where produced ZERO gradients for unused
+            # branches. Preserve that (rather than None), so AdamW/momentum
+            # and DDP behave the same without running the skipped encoder.
+            skipped = []
+            if conditional is None:
+                skipped.extend(self.image_encoder.parameters())
+            if unconditional is None:
+                skipped.append(self.pos_UNet)
+                skipped.extend(self.uncond_image_projection.parameters())
+            zero_dependency = feature.new_zeros(())
+            for parameter in skipped:
+                if parameter.requires_grad:
+                    zero_dependency = zero_dependency + (parameter.reshape(-1)[0] * 0.0).to(feature)
+            feature = feature + zero_dependency
+        if getattr(self, "_debug_capture_shapes", False):
+            self._debug_last_shapes = {"image_feat": tuple(feature.shape)}
+        return feature
 
     def condition_image_feature(
         self,

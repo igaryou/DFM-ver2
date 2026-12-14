@@ -407,6 +407,20 @@ def source_supervision_schedule(
     )
 
 
+def source_supervision_active(supervision: dict, epoch_index: int) -> bool:
+    """Return whether source supervision is enabled for this zero-based epoch."""
+    if isinstance(epoch_index, bool) or not isinstance(epoch_index, int):
+        raise ValueError("epoch_index must be an integer")
+    if epoch_index < 0:
+        raise ValueError("epoch_index must be non-negative")
+    active_epochs = supervision.get("active_epochs")
+    if active_epochs is None:
+        return True
+    start = int(active_epochs["start"])
+    end = active_epochs["end"]
+    return epoch_index >= start and (end is None or epoch_index < int(end))
+
+
 def variance_only_kl(logvar: torch.Tensor, target_std: float) -> torch.Tensor:
     """KL[N(mu, exp(logvar)) || N(mu, target_std**2)] in FP32.
 
@@ -462,6 +476,7 @@ def sample_prior(
     classes = config["dataset"]["num_classes"]
     source = config["source"]
     cfg_enabled = bool(config.get("cfg", {}).get("enabled", False))
+    cfg_method = config.get("cfg", {}).get("method", "standard")
     if condition_drop_mask is not None:
         if not cfg_enabled or sampling_mode != "training":
             raise ValueError(
@@ -530,7 +545,7 @@ def sample_prior(
     mu_state: torch.Tensor | None = None
     with source_context:
         if source["prior_type"] == "image_gaussian":
-            if condition_drop_mask is not None:
+            if condition_drop_mask is not None and cfg_method == "standard":
                 conditional_mu, logvar = source_statistics(source_model, image)
                 unconditional_mu = unconditional_source_mean(
                     source_model,
@@ -673,6 +688,7 @@ def sample_prior(
     scheduled_weight, schedule_progress = source_supervision_schedule(
         supervision, optimizer_step, epoch_index
     )
+    supervision_is_active = source_supervision_active(supervision, epoch_index)
     if (
         supervision_type in {"align", "cross_entropy"}
         and (
@@ -681,8 +697,9 @@ def sample_prior(
         )
     ):
         supervision_weight = scheduled_weight
-    if source_frozen:
-        # Frozen sources still run forward for mu/entropy/x0, but never add CE grads.
+    if source_frozen or not supervision_is_active:
+        # The source still runs for mu/entropy/x0, but supervision is neither
+        # evaluated nor added to the optimization objective.
         supervision_type = "none"
         supervision_weight = 0.0
     if (
@@ -780,6 +797,7 @@ def sample_prior(
         "source_variance_ratio": variance.mean() / target_variance,
         "source_x0_abs": x0.detach().abs().mean(),
         "source_frozen": mu.new_tensor(float(source_frozen)),
+        "source_supervision_active": mu.new_tensor(float(supervision_is_active)),
         "source_checkpoint_loaded": mu.new_tensor(float(
             getattr(source_model, "_source_checkpoint_loaded", bool(source.get("checkpoint")))
         )),

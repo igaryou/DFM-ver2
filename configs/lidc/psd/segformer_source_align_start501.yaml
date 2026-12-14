@@ -1,0 +1,31 @@
+# Train epochs 1..500 without align; enable align at displayed epoch 501.
+extends: segformer_source_align_joint.yaml
+
+experiment:
+  name: dfm_lidc_align
+  output_dir: /home/igarashi_25/DFM/results/lidc/base_align_0.01
+
+source:
+  supervision:
+    type: align
+    # Change this field, rather than the legacy source.align_weight.
+    weight: 0.01
+    active_epochs:
+      # Zero-based: displayed first active epoch = start + 1.
+      # start=500 leaves epoch_0500.pt free of align optimization.
+      start: 500
+      end: null
+
+training:
+  epochs: 1000
+  # Save only at these evaluation epochs; 500 is the align-free resume point.
+  validation_epochs: [1, 500, 599, 700, 800, 900, 1000]
+
+checkpoint:
+  resume: null
+  init_from: null
+  weights_from: null
+
+wandb:
+  name: dfm-lidc-align
+  tags: [lidc, psd, align-start501]

@@ -8,7 +8,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from model import group_norm
+from config import lightweight_unet_settings, source_dfm_unet_settings
+from model import DFMUNet, group_norm
 from segformer_architecture import (
     SEGFORMER_DECODER_HIDDEN,
     SEGFORMER_DEPTHS,
@@ -19,8 +20,66 @@ from segformer_architecture import (
 from state_space import state_spatial_size
 
 
+class SourceResidualBlock(nn.Module):
+    def __init__(self, channels: int):
+        super().__init__()
+        self.branch = nn.Sequential(
+            group_norm(channels), nn.SiLU(), nn.Conv2d(channels, channels, 3, padding=1),
+            group_norm(channels), nn.SiLU(), nn.Conv2d(channels, channels, 3, padding=1),
+        )
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        return features + self.branch(features)
+
+
+class LightweightSourceUNet(nn.Module):
+    """RGB-only residual U-Net with additive skips and no time conditioning."""
+
+    def __init__(
+        self, in_channels: int, out_channels: int, *, base_channels: int,
+        channel_mults: list[int], encoder_res_blocks: list[int], decoder_res_blocks: list[int],
+    ):
+        super().__init__()
+        widths = [base_channels * multiplier for multiplier in channel_mults]
+        transitions = list(zip(widths, widths[1:]))
+
+        def stage(width, count):
+            # Keep the parameter names used by existing one-block checkpoints.
+            if count == 1:
+                return SourceResidualBlock(width)
+            return nn.Sequential(*(SourceResidualBlock(width) for _ in range(count)))
+
+        self.input = nn.Conv2d(in_channels, widths[0], 3, padding=1)
+        self.down_blocks = nn.ModuleList(
+            stage(width, count) for width, count in zip(widths, encoder_res_blocks)
+        )
+        self.downsamples = nn.ModuleList(
+            nn.Conv2d(low, high, 3, stride=2, padding=1) for low, high in transitions
+        )
+        self.upsamples = nn.ModuleList(
+            nn.Conv2d(high, low, 1) for low, high in reversed(transitions)
+        )
+        self.up_blocks = nn.ModuleList(
+            stage(width, count) for width, count in zip(reversed(widths[:-1]), decoder_res_blocks)
+        )
+        self.output = nn.Conv2d(widths[0], out_channels, 1)
+
+    def forward(self, image: torch.Tensor) -> torch.Tensor:
+        features = self.input(image)
+        skips = []
+        for block, downsample in zip(self.down_blocks, self.downsamples):
+            features = block(features)
+            skips.append(features)
+            features = downsample(features)
+        features = self.down_blocks[-1](features)
+        for skip, projection, block in zip(reversed(skips), self.upsamples, self.up_blocks):
+            features = F.interpolate(features, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+            features = block(projection(features) + skip)
+        return self.output(features)
+
+
 class UNetSourceGenerator(nn.Module):
-    """Small source option for offline/debug use."""
+    """Gaussian source with a CNN or an image-only U-Net predictor."""
 
     def __init__(
         self,
@@ -30,6 +89,11 @@ class UNetSourceGenerator(nn.Module):
         fixed_std,
         state_downsample_factor: int = 4,
         in_channels: int = 3,
+        *,
+        variant: str = "legacy",
+        mu_tanh_scale: float = 0.0,
+        lightweight_unet: dict | None = None,
+        dfm_unet: dict | None = None,
     ):
         super().__init__()
         self.num_classes = num_classes
@@ -39,6 +103,20 @@ class UNetSourceGenerator(nn.Module):
         if 2**stages != state_downsample_factor:
             raise ValueError("source state_downsample_factor must be a power of two")
         self.state_downsample_factor = state_downsample_factor
+        self.variant = variant
+        self.mu_tanh_scale = mu_tanh_scale
+        if variant == "lightweight":
+            settings = lightweight_unet_settings(
+                {"decoder_channels": channels, "lightweight_unet": lightweight_unet or {}}
+            )
+            self.network = LightweightSourceUNet(in_channels, output_channels, **settings)
+            return
+        if variant == "dfm_unet":
+            settings = source_dfm_unet_settings({"dfm_unet": dfm_unet or {}})
+            self.network = DFMUNet(in_channels, output_channels, time_dim=None, **settings)
+            return
+        if variant != "legacy":
+            raise ValueError(f"Unknown source U-Net variant: {variant}")
         layers: list[nn.Module] = []
         current_channels = in_channels
         for _ in range(stages):
@@ -57,14 +135,17 @@ class UNetSourceGenerator(nn.Module):
 
     def forward_statistics(self, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         output = self.network(image)
-        assert output.shape[-2:] == state_spatial_size(
-            image, self.state_downsample_factor
-        )
+        target_size = state_spatial_size(image, self.state_downsample_factor)
+        if self.variant != "legacy" and output.shape[-2:] != target_size:
+            output = F.interpolate(output, size=target_size, mode="bilinear", align_corners=False)
+        assert output.shape[-2:] == target_size
         if self.fixed_std is None:
             mu, logvar = output.chunk(2, dim=1)
         else:
             mu = output
             logvar = torch.full_like(mu, math.log(float(self.fixed_std) ** 2))
+        if self.mu_tanh_scale > 0:
+            mu = torch.tanh(mu) * self.mu_tanh_scale
         return mu, logvar
 
     def forward(self, image: torch.Tensor):
@@ -542,11 +623,16 @@ def build_source_model(config: dict):
             init_logvar_at_target=regularization["init_at_target"],
         )
     elif source["backbone"] == "unet":
+        variant = source.get("unet_variant", "legacy")
         model = UNetSourceGenerator(
             config["dataset"]["num_classes"], source["decoder_channels"],
             source["learned_logvar"], fixed_std,
             config["model"].get("state_downsample_factor", 4),
             config["dataset"].get("in_channels", 3),
+            variant=variant,
+            mu_tanh_scale=source["mu_tanh_scale"] if variant != "legacy" else 0.0,
+            lightweight_unet=source.get("lightweight_unet"),
+            dfm_unet=source.get("dfm_unet"),
         )
     else:
         model = SegFormerSourceGenerator(
@@ -573,8 +659,10 @@ def build_source_model(config: dict):
         model.load_state_dict(state, strict=True)
         checkpoint_loaded = True
     cfg = config.get("cfg", {})
-    if cfg.get("enabled", False) and cfg.get("uncond_source", {}).get(
-        "enabled", True
+    if (
+        cfg.get("enabled", False)
+        and cfg.get("method", "standard") == "standard"
+        and cfg.get("uncond_source", {}).get("enabled", True)
     ):
         state_size = state_spatial_size(
             config["dataset"]["image_size"],

@@ -1,0 +1,21 @@
+extends: _base_align01.yaml
+
+experiment:
+  name: cityscapes_exp2_source_dfm_unet_base32_attention
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/ablation/exp2_source_dfm_unet_base32_attention
+
+source:
+  backbone: unet
+  unet_variant: dfm_unet
+  pretrained: false
+  dfm_unet:
+    base_channels: 25
+    channel_mults: [1, 2, 3, 4, 8]
+    num_res_blocks: 1
+    attention_levels: [3,4]  # 0始まり。最深段のEncoder・中央・Decoderで有効。
+    num_heads: 4
+    dropout: 0.0
+
+wandb:
+  name: cityscapes-exp2-source-dfm-unet-base32-attention
+  tags: [cityscapes, lightweight-ablation, exp2, attention]

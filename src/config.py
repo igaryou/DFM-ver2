@@ -113,6 +113,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "fusion_channels": 128,
         "image_encoder": {
             "type": "rrdb",
+            "base_channels": None,
             "variant": "tiny",
             "pretrained": False,
             "freeze": False,
@@ -162,6 +163,21 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "backbone": "segformer",
         "segformer_variant": "b0",
         "segformer_decoder": "custom",
+        "unet_variant": "legacy",
+        "dfm_unet": {
+            "base_channels": 32,
+            "channel_mults": [1, 2, 4, 4, 8],
+            "num_res_blocks": 1,
+            "attention_levels": [4],
+            "num_heads": 4,
+            "dropout": 0.0,
+        },
+        "lightweight_unet": {
+            "base_channels": None,
+            "channel_mults": [1, 2, 4, 8],
+            "encoder_res_blocks": 1,
+            "decoder_res_blocks": 1,
+        },
         "pretrained": True,
         "checkpoint": None,
         "freeze": False,
@@ -200,6 +216,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "type": None,
             "weight": None,
             "include_void": False,
+            "active_epochs": {
+                "start": 0,
+                "end": None,
+            },
             "weight_schedule": {
                 "type": "fixed",
                 "initial": None,
@@ -242,6 +262,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "cfg": {
         "enabled": False,
+        "method": "standard",
         "dropout_prob": 0.1,
         # Backward-compatible shorthand accepted by early CFG experiment files.
         "uncond_image_channels": None,
@@ -253,6 +274,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "enabled": True,
             "channels": 64,
             "init": "zeros",
+            "init_std": 0.02,
+            "share_image_encoder": False,
             "projection": {"type": "conv1x1"},
         },
     },
@@ -411,6 +434,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
     },
     "checkpoint": {
+        "save_only_validation_epochs": False,
+        "selection": {"metric": "mIoU", "mode": "max", "after_epoch": 0},
         "resume": None,
         "init_from": None,
         "weights_from": None,
@@ -523,6 +548,64 @@ def _validate_required(raw: dict[str, Any]) -> None:
             raise ValueError(f"Missing required config key: {dotted}")
 
 
+def lightweight_unet_settings(source: dict) -> dict:
+    """Resolve source U-Net widths and per-stage block counts."""
+    defaults = DEFAULT_CONFIG["source"]["lightweight_unet"]
+    options = {**defaults, **source.get("lightweight_unet", {})}
+    base = options["base_channels"]
+    if base is None:
+        base = source["decoder_channels"]
+    if type(base) is not int or base < 1:
+        raise ValueError("source lightweight U-Net base width must be a positive integer")
+    mults = options["channel_mults"]
+    if not isinstance(mults, list) or len(mults) < 2 or any(
+        type(mult) is not int or mult < 1 for mult in mults
+    ):
+        raise ValueError("source.lightweight_unet.channel_mults requires at least two positive integers")
+
+    def counts(key, stages):
+        values = options[key]
+        if type(values) is int:
+            values = [values] * stages
+        if not isinstance(values, list) or len(values) != stages or any(
+            type(count) is not int or count < 0 for count in values
+        ):
+            raise ValueError(
+                f"source.lightweight_unet.{key} requires a nonnegative integer "
+                f"or a list of {stages} nonnegative integers"
+            )
+        return list(values)
+
+    return dict(
+        base_channels=base, channel_mults=list(mults),
+        encoder_res_blocks=counts("encoder_res_blocks", len(mults)),
+        decoder_res_blocks=counts("decoder_res_blocks", len(mults) - 1),
+    )
+
+
+def source_dfm_unet_settings(source: dict) -> dict:
+    options = {**DEFAULT_CONFIG["source"]["dfm_unet"], **source.get("dfm_unet", {})}
+    for key in ("base_channels", "num_res_blocks", "num_heads"):
+        if type(options[key]) is not int or options[key] < 1:
+            raise ValueError(f"source.dfm_unet.{key} must be a positive integer")
+    mults = options["channel_mults"]
+    if not isinstance(mults, list) or len(mults) < 2 or any(
+        type(mult) is not int or mult < 1 for mult in mults
+    ):
+        raise ValueError("source.dfm_unet.channel_mults requires at least two positive integers")
+    levels = options["attention_levels"]
+    if not isinstance(levels, list) or any(
+        type(level) is not int or not 0 <= level < len(mults) for level in levels
+    ) or len(levels) != len(set(levels)):
+        raise ValueError("source.dfm_unet.attention_levels must contain unique stage indices")
+    if any(options["base_channels"] * mults[level] % options["num_heads"] for level in levels):
+        raise ValueError("source.dfm_unet attention stage widths must be divisible by num_heads")
+    dropout = options["dropout"]
+    if type(dropout) not in (int, float) or not 0 <= dropout < 1:
+        raise ValueError("source.dfm_unet.dropout must be in [0, 1)")
+    return {**options, "channel_mults": list(mults), "attention_levels": sorted(levels)}
+
+
 def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     stage = select(config, "experiment.stage")
     valid_stages = {
@@ -552,6 +635,9 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     cfg = config["cfg"]
     if not isinstance(cfg["enabled"], bool):
         raise ValueError("cfg.enabled must be a boolean")
+    cfg_method = cfg["method"]
+    if cfg_method not in {"standard", "crossflow"}:
+        raise ValueError("cfg.method must be standard or crossflow")
     dropout_prob = cfg["dropout_prob"]
     if (
         isinstance(dropout_prob, bool)
@@ -564,8 +650,15 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         block = cfg[block_name]
         if not isinstance(block["enabled"], bool):
             raise ValueError(f"cfg.{block_name}.enabled must be a boolean")
-        if block["init"] != "zeros":
-            raise ValueError(f"cfg.{block_name}.init currently supports only zeros")
+        supported_init = {"zeros", "normal"} if block_name == "uncond_image" else {"zeros"}
+        if block["init"] not in supported_init:
+            raise ValueError(f"cfg.{block_name}.init must be one of {sorted(supported_init)}")
+    init_std = cfg["uncond_image"]["init_std"]
+    if (
+        isinstance(init_std, bool) or not isinstance(init_std, (int, float))
+        or not math.isfinite(init_std) or init_std <= 0
+    ):
+        raise ValueError("cfg.uncond_image.init_std must be finite and positive")
     shorthand_channels = cfg.get("uncond_image_channels")
     if shorthand_channels is not None:
         if (
@@ -582,8 +675,29 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         or uncond_channels <= 0
     ):
         raise ValueError("cfg.uncond_image.channels must be a positive integer")
-    if cfg["uncond_image"]["projection"]["type"] != "conv1x1":
-        raise ValueError("cfg.uncond_image.projection.type must be conv1x1")
+    projection_type = cfg["uncond_image"]["projection"]["type"]
+    if projection_type not in {"conv1x1", "identity", "rrdb"}:
+        raise ValueError(
+            "cfg.uncond_image.projection.type must be conv1x1, identity or rrdb"
+        )
+    share_encoder = cfg["uncond_image"]["share_image_encoder"]
+    if not isinstance(share_encoder, bool):
+        raise ValueError("cfg.uncond_image.share_image_encoder must be boolean")
+    if share_encoder and projection_type != "rrdb":
+        raise ValueError("share_image_encoder requires cfg.uncond_image.projection.type=rrdb")
+    if projection_type == "rrdb":
+        if uncond_channels != config["dataset"]["in_channels"]:
+            raise ValueError("CFG RRDB embedding channels must match dataset.in_channels")
+        if config["model"]["image_encoder"]["type"] != "rrdb":
+            raise ValueError("CFG RRDB projection requires model.image_encoder.type=rrdb")
+    if (
+        projection_type == "identity"
+        and uncond_channels != config["model"]["fusion_channels"]
+    ):
+        raise ValueError(
+            "CFG identity projection requires "
+            "cfg.uncond_image.channels == model.fusion_channels"
+        )
     if cfg["enabled"]:
         if config["source"]["prior_type"] != "image_gaussian":
             raise ValueError("CFG training requires source.prior_type=image_gaussian")
@@ -598,15 +712,38 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("CFG training requires source.fixed_std > 0")
         if config["source"]["freeze"]:
             raise ValueError("CFG training requires source.freeze=false")
-        if config["source"].get("use_loss_align", False):
-            raise ValueError("CFG training requires source.use_loss_align=false")
         supervision = config["source"].get("supervision") or {}
-        if supervision.get("type") not in {None, "none"} or float(
-            supervision.get("weight") or 0.0
-        ) != 0.0:
-            raise ValueError("CFG training requires source.supervision.type=none and weight=0")
-        if not cfg["uncond_source"]["enabled"] or not cfg["uncond_image"]["enabled"]:
-            raise ValueError("CFG training requires both unconditional branches enabled")
+        if cfg_method == "standard":
+            if config["source"].get("use_loss_align", False):
+                raise ValueError(
+                    "standard CFG training requires source.use_loss_align=false"
+                )
+            if supervision.get("type") not in {None, "none"} or float(
+                supervision.get("weight") or 0.0
+            ) != 0.0:
+                raise ValueError(
+                    "standard CFG training requires "
+                    "source.supervision.type=none and weight=0"
+                )
+            if not cfg["uncond_source"]["enabled"]:
+                raise ValueError(
+                    "standard CFG training requires the unconditional source branch"
+                )
+        elif supervision.get("type") not in {None, "none", "align"}:
+            raise ValueError(
+                "crossflow CFG source.supervision.type must be none or align"
+            )
+        if (
+            cfg_method == "crossflow"
+            and config["source"].get("detach_from_flow", False)
+        ):
+            raise ValueError(
+                "crossflow CFG requires source.detach_from_flow=false"
+            )
+        if not cfg["uncond_image"]["enabled"]:
+            raise ValueError(
+                "CFG training requires the unconditional image branch"
+            )
         if config["model"].get("endpoint", {}).get("type", "unet") != "unet":
             raise ValueError("CFG currently supports model.endpoint.type=unet")
     evaluation_cfg = config["evaluation"]["cfg"]
@@ -936,6 +1073,12 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     image_encoder = config["model"]["image_encoder"]
     if image_encoder["type"] not in {"rrdb", "swin", "convnext"}:
         raise ValueError("model.image_encoder.type must be rrdb, swin, or convnext")
+    rrdb_width = image_encoder["base_channels"]
+    if rrdb_width is not None:
+        if type(rrdb_width) is not int or rrdb_width < 1:
+            raise ValueError("model.image_encoder.base_channels must be a positive integer or null")
+        if image_encoder["type"] != "rrdb" or endpoint["type"] != "unet":
+            raise ValueError("model.image_encoder.base_channels requires an RRDB image encoder and U-Net endpoint")
     if image_encoder["variant"] not in {"tiny", "small", "base", "large"}:
         raise ValueError(
             "model.image_encoder.variant must be tiny, small, base, or large"
@@ -1084,6 +1227,25 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         )
     if config["source"]["backbone"] not in {"segformer", "unet"}:
         raise ValueError("source.backbone must be segformer or unet")
+    source = config["source"]
+    variant = source["unet_variant"]
+    if variant not in {"legacy", "lightweight", "dfm_unet"}:
+        raise ValueError("source.unet_variant must be legacy, lightweight, or dfm_unet")
+    if variant != "legacy" and (
+        source["backbone"] != "unet"
+        or source["type"] != "trainable_segformer"
+        or source["pretrained"]
+        or source["freeze_encoder"]
+        or source["logvar_model"]["mode"] != "shared"
+    ):
+        raise ValueError(
+            f"source.unet_variant={variant} requires a trainable unet backbone with "
+            "no pretrained weights or separate encoder freeze and a shared variance model"
+        )
+    if variant == "lightweight":
+        lightweight_unet_settings(source)
+    elif variant == "dfm_unet":
+        source_dfm_unet_settings(source)
     if config["source"]["segformer_variant"] not in {f"b{i}" for i in range(6)}:
         raise ValueError(
             "source.segformer_variant must be b0, b1, b2, b3, b4, or b5"
@@ -1261,6 +1423,29 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             weight_schedule.pop(key, None)
     if not isinstance(supervision.get("include_void", False), bool):
         raise ValueError("source.supervision.include_void must be boolean")
+    active_epochs = supervision.get("active_epochs", {"start": 0, "end": None})
+    start_epoch = active_epochs["start"]
+    end_epoch = active_epochs["end"]
+    if (
+        isinstance(start_epoch, bool)
+        or not isinstance(start_epoch, int)
+        or start_epoch < 0
+    ):
+        raise ValueError(
+            "source.supervision.active_epochs.start must be a non-negative integer"
+        )
+    if (
+        end_epoch is not None
+        and (
+            isinstance(end_epoch, bool)
+            or not isinstance(end_epoch, int)
+            or end_epoch <= start_epoch
+        )
+    ):
+        raise ValueError(
+            "source.supervision.active_epochs.end must be null or an integer "
+            "greater than start"
+        )
     source_diagnostics = config["source"]["diagnostics"]
     if not isinstance(source_diagnostics["enabled"], bool) or not isinstance(
         source_diagnostics["visualization"], bool
@@ -1295,6 +1480,9 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     if supervision.get("include_void", False) is False:
         # Preserve the exact legacy resolved supervision mapping.
         supervision.pop("include_void", None)
+    if active_epochs == {"start": 0, "end": None}:
+        # Preserve legacy resolved configs while allowing an explicit bounded range.
+        supervision.pop("active_epochs", None)
     if config["flow"]["time_eps"] <= 0:
         raise ValueError("flow.time_eps must be positive")
     target_smoothing = config["flow"]["target_smoothing"]
@@ -1389,6 +1577,29 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     invalid = config["loss"]["consistency"]["invalid_teacher"]
     if invalid["strategy"] not in {"clamp", "mask_pixel", "skip_batch"}:
         raise ValueError("invalid_teacher.strategy must be clamp, mask_pixel, or skip_batch")
+    selection = config["checkpoint"]["selection"]
+    only_validation = config["checkpoint"]["save_only_validation_epochs"]
+    if not isinstance(only_validation, bool):
+        raise ValueError("checkpoint.save_only_validation_epochs must be boolean")
+    if only_validation and config["training"]["stages"]["enabled"]:
+        raise ValueError("save_only_validation_epochs is not supported with staged training")
+    metric = selection["metric"]
+    if metric != "mIoU":
+        valid_metrics = {
+            f"{prefix}{count}"
+            for prefix in ("ged", "hm_iou")
+            for count in config["evaluation"]["stochastic_num_samples"]
+        }
+        if config["dataset"]["protocol"] != "lidc" or metric not in valid_metrics:
+            raise ValueError("checkpoint.selection.metric must be mIoU or an enabled LIDC gedN/hm_iouN metric")
+    expected_mode = "min" if metric.startswith("ged") else "max"
+    if selection["mode"] != expected_mode:
+        raise ValueError(f"checkpoint.selection.mode must be {expected_mode!r} for {metric}")
+    after_epoch = selection["after_epoch"]
+    if isinstance(after_epoch, bool) or not isinstance(after_epoch, int) or after_epoch < 0:
+        raise ValueError("checkpoint.selection.after_epoch must be a non-negative integer")
+    if config["training"]["stages"]["enabled"] and selection != DEFAULT_CONFIG["checkpoint"]["selection"]:
+        raise ValueError("Custom checkpoint selection is not supported with staged training")
     checkpoint_sources = {
         key: config["checkpoint"][key]
         for key in ("resume", "init_from", "weights_from")
@@ -1527,6 +1738,17 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
 def apply_overrides(config: dict[str, Any], overrides: Iterable[str]) -> dict[str, Any]:
     result = copy.deepcopy(config)
     overrides = tuple(overrides)
+    if any(
+        override.split("=", 1)[0].startswith(
+            "source.supervision.active_epochs."
+        )
+        for override in overrides
+    ):
+        # The unbounded default is omitted from legacy resolved configs.
+        result["source"]["supervision"].setdefault(
+            "active_epochs",
+            copy.deepcopy(DEFAULT_CONFIG["source"]["supervision"]["active_epochs"]),
+        )
     if any(
         override.split("=", 1)[0].startswith(
             "source.supervision.weight_schedule."

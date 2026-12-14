@@ -1,0 +1,27 @@
+# First produce epoch_0500.pt using segformer_source_align_start501.yaml.
+# Restore model, optimizer, scheduler, scaler and progress; resume at epoch 501.
+extends: segformer_source_align_start501.yaml
+
+experiment:
+  name: dfm_lidc_align_resume500
+  # Use a different directory for each comparison.
+  output_dir: /home/igarashi_25/DFM/results/lidc/base_align_0.030
+
+checkpoint:
+  resume: /home/igarashi_25/DFM/results/lidc/base_align_0.01/epoch_0500.pt
+  init_from: null
+  weights_from: null
+
+source:
+  supervision:
+    # Independently edit weight and start for each comparison.
+    weight: 0.030
+    active_epochs:
+      # 500 -> displayed epoch 501; 600 -> displayed epoch 601.
+      # Epochs 1..500 are already completed and cannot be replayed by this setting.
+      start: 500
+      end: null
+
+wandb:
+  name: dfm-lidc-align-resume500
+  tags: [lidc, psd, resume500, align-ablation]

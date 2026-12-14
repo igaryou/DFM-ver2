@@ -1,0 +1,11 @@
+extends: ../_base_/cityscapes_256x512_800ep_cfg_no_align.yaml
+
+experiment:
+  name: dfm_cityscapes_cfg_identity_256x512_800ep
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/cfg_identity_256x512_800ep
+
+cfg:
+  uncond_image:
+    channels: 128
+    projection:
+      type: identity

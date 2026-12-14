@@ -1,8 +1,8 @@
-extends: ../_base_/cityscapes_256x512_800ep_rrdb_ver2.yaml
+extends: cityscapes_256x512_800ep_rrdb_ver2.yaml
 
 experiment:
   name: dfm_cityscapes_cfg_256x512_800ep
-  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/cfg_256x512_800ep
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/cfg_256x512_800ep_ver2
 
 source:
   prior_type: image_gaussian
@@ -23,10 +23,10 @@ cfg:
     init: zeros
   uncond_image:
     enabled: true
-    channels: 64
+    channels: 128
     init: zeros
     projection:
-      type: conv1x1
+      type: identity
 
 evaluation:
   num_steps: 1

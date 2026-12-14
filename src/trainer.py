@@ -19,6 +19,7 @@ from checkpoint import (
 )
 from adaptive_path import shannon_entropy
 from config import save_resolved_config
+from checkpoint_selection import update_best_selection
 from dataset import ade20k_eval_collate, build_dataset
 from dfm_stabilization import GradientSurgeryAccumulator
 from distributed import (
@@ -297,6 +298,8 @@ def _epoch_total_iterations(
 def _optimizer_step_validation_trigger(
     config: dict, global_step: int
 ) -> str | None:
+    if config["checkpoint"]["save_only_validation_epochs"]:
+        return None
     max_optimizer_steps = config["training"]["max_optimizer_steps"]
     if (
         max_optimizer_steps is not None
@@ -315,6 +318,8 @@ def _optimizer_step_validation_trigger(
 
 
 def _optimizer_step_checkpoint_due(config: dict, global_step: int) -> bool:
+    if config["checkpoint"]["save_only_validation_epochs"]:
+        return False
     interval = config["training"]["checkpoint_interval_steps"]
     return (
         interval is not None
@@ -1631,6 +1636,17 @@ def run_training(config: dict, *, joint_entrypoint: bool = False) -> dict:
             state.best_source_miou = float("-inf")
         if not hasattr(state, "best_flow_miou"):
             state.best_flow_miou = state.best_miou
+        if (
+            getattr(state, "best_selection", None) is None
+            and config["checkpoint"]["selection"] == {
+                "metric": "mIoU", "mode": "max", "after_epoch": 0
+            }
+            and math.isfinite(state.best_miou)
+        ):
+            state.best_selection = {
+                "policy": dict(config["checkpoint"]["selection"]),
+                "value": state.best_miou, "epoch": None,
+            }
         active_stage = training_stage_for_epoch(
             config, min(state.start_epoch, config["training"]["epochs"] - 1)
         )
@@ -1676,6 +1692,9 @@ def run_training(config: dict, *, joint_entrypoint: bool = False) -> dict:
             consistency_enabled=consistency_config["enabled"],
             consistency_start_epoch=consistency_config["start_epoch"],
         )
+        only_validation_epochs = config["checkpoint"]["save_only_validation_epochs"]
+        if only_validation_epochs:
+            numbered_checkpoint_epochs = set(training["validation_epochs"])
         metrics_path = output_dir / "metrics.jsonl"
         total_iterations = getattr(state, "micro_step", 0)
         last_metrics: dict = {
@@ -1738,10 +1757,15 @@ def run_training(config: dict, *, joint_entrypoint: bool = False) -> dict:
                     state, result, flow_enabled=not active_stage.source_only
                 )
             else:
-                is_new_best = result["mIoU"] > previous_best
-                if is_new_best:
+                if result["mIoU"] > previous_best:
                     state.best_miou = result["mIoU"]
                     state.best_flow_miou = state.best_miou
+                is_new_best = update_best_selection(
+                    config["checkpoint"]["selection"], state, result, displayed_epoch
+                )
+                result["best_checkpoint_improved"] = is_new_best
+                if getattr(state, "best_selection", None) is not None:
+                    result["best_selection"] = state.best_selection
             result.update({
                 "best_source_mIoU": state.best_source_miou,
                 "best_flow_mIoU": state.best_flow_miou,
@@ -1766,6 +1790,12 @@ def run_training(config: dict, *, joint_entrypoint: bool = False) -> dict:
                     result.get("num_steps", config["evaluation"]["num_steps"]),
                     result.get("num_samples", config["evaluation"]["num_samples"]),
                 )
+                if not staged:
+                    logger.info(
+                        "best checkpoint policy=%s improved=%s best=%s",
+                        config["checkpoint"]["selection"], is_new_best,
+                        getattr(state, "best_selection", None),
+                    )
                 diagnostic_summary = " ".join(
                     f"{key}={result[key]:.6g}"
                     for key in DIAGNOSTIC_RESULT_KEYS if key in result
@@ -1819,6 +1849,9 @@ def run_training(config: dict, *, joint_entrypoint: bool = False) -> dict:
                         wandb_payload["best/source_mIoU"] = state.best_source_miou
                     if math.isfinite(state.best_flow_miou):
                         wandb_payload["best/flow_mIoU"] = state.best_flow_miou
+                    selected = getattr(state, "best_selection", None)
+                    if not staged and selected is not None:
+                        wandb_payload[f"best/{selected['policy']['metric']}"] = selected["value"]
                     wandb_run.log(wandb_payload, step=state.global_step)
             best_filenames = list(staged_best_filenames)
             if not staged and is_new_best and trigger in {
@@ -1829,6 +1862,7 @@ def run_training(config: dict, *, joint_entrypoint: bool = False) -> dict:
                 assert_checkpointable_surgery_state()
                 checkpoint_metrics = {
                     **result,
+                    "best_selection": getattr(state, "best_selection", None),
                     "best_mIoU": state.best_miou,
                     "best_source_mIoU": state.best_source_miou,
                     "best_flow_mIoU": state.best_flow_miou,
@@ -2054,6 +2088,7 @@ def run_training(config: dict, *, joint_entrypoint: bool = False) -> dict:
                         if validation_trigger is not None or numbered_step_due:
                             assert_checkpointable_surgery_state()
                             checkpoint_metrics = {
+                                "best_selection": getattr(state, "best_selection", None),
                                 **(
                                     validation_metrics
                                     if validation_step == state.global_step
@@ -2206,14 +2241,14 @@ def run_training(config: dict, *, joint_entrypoint: bool = False) -> dict:
             )
             configured_epoch_due = (
                 displayed_epoch in set(training["validation_epochs"])
-                or interval_epoch_due
+                or (interval_epoch_due and not only_validation_epochs)
             )
             reached_final_optimizer_step = (
                 max_optimizer_steps is not None
                 and state.global_step >= max_optimizer_steps
             )
             if (
-                (configured_epoch_due or reached_final_optimizer_step)
+                (configured_epoch_due or (reached_final_optimizer_step and not only_validation_epochs))
                 and state.global_step not in validated_optimizer_steps
             ):
                 trigger = (
@@ -2232,12 +2267,16 @@ def run_training(config: dict, *, joint_entrypoint: bool = False) -> dict:
                 **raw_epoch_metrics,
                 **epoch_report,
                 **(validation_metrics or {}),
+                "best_selection": getattr(state, "best_selection", None),
                 "best_mIoU": state.best_miou,
                 "best_source_mIoU": state.best_source_miou,
                 "best_flow_mIoU": state.best_flow_miou,
             }
             filenames = []
-            if state.global_step not in latest_checkpoint_steps:
+            if (
+                state.global_step not in latest_checkpoint_steps
+                and (not only_validation_epochs or configured_epoch_due)
+            ):
                 filenames.append("latest.pt")
             if displayed_epoch in numbered_checkpoint_epochs:
                 filenames.append(f"epoch_{epoch_index + 1:04d}.pt")
@@ -2246,7 +2285,7 @@ def run_training(config: dict, *, joint_entrypoint: bool = False) -> dict:
                 and validation_metrics is not None
                 and validation_step == state.global_step
                 and state.global_step not in best_checkpoint_steps
-                and validation_metrics["mIoU"] >= state.best_miou
+                and validation_metrics.get("best_checkpoint_improved", False)
             ):
                 filenames.append("best.pt")
             if filenames:

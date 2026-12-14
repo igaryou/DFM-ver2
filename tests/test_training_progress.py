@@ -222,8 +222,9 @@ def test_epoch_report_has_cfm_names_and_does_not_invent_other_losses():
     assert "ce_ec:2.207307 td:0.000021" in summary
 
 
+@pytest.mark.parametrize("only_validation_epochs", [False, True])
 def test_training_logs_only_one_epoch_record_and_one_epoch_wandb_call(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, only_validation_epochs
 ):
     output_dir = tmp_path / "run"
     config = load_config(
@@ -237,6 +238,7 @@ def test_training_logs_only_one_epoch_record_and_one_epoch_wandb_call(
             "training.grad_accum_steps=2",
             "training.log_interval=1",
             "training.validation_epochs=[]",
+            f"checkpoint.save_only_validation_epochs={str(only_validation_epochs).lower()}",
             "wandb.enabled=false",
         ],
     )
@@ -375,6 +377,9 @@ def test_training_logs_only_one_epoch_record_and_one_epoch_wandb_call(
         base_source_lr * expected_factor
     )
 
+    if only_validation_epochs:
+        assert saved_checkpoints == []
+        return
     assert len(saved_checkpoints) == 1
     assert saved_checkpoints[0]["filenames"] == ["latest.pt"]
     saved_scheduler = saved_checkpoints[0]["scheduler"]

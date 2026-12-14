@@ -41,6 +41,52 @@ def _zero(reference: torch.Tensor) -> torch.Tensor:
     return reference.float().sum() * 0.0
 
 
+def encode_training_image(endpoint, image, condition_drop_mask):
+    if condition_drop_mask is not None and hasattr(endpoint, "encode_conditioned_image"):
+        return endpoint.encode_conditioned_image(image, condition_drop_mask)
+    feature = endpoint.encode_image(image)
+    if condition_drop_mask is not None:
+        feature = endpoint.condition_image_feature(feature, condition_drop_mask)
+    return feature
+
+
+def crossflow_exchange_targets(
+    target: torch.Tensor,
+    condition_drop_mask: torch.Tensor,
+    spatial_valid_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Use the next local-batch target only for dropped CrossFlow samples."""
+    if target.ndim != 3:
+        raise ValueError("CrossFlow target must have shape [B,H,W]")
+    if (
+        condition_drop_mask.shape != (target.shape[0],)
+        or condition_drop_mask.dtype != torch.bool
+    ):
+        raise ValueError(
+            "CrossFlow condition_drop_mask must be boolean with shape [B]"
+        )
+    if spatial_valid_mask is not None:
+        if spatial_valid_mask.shape != target.shape:
+            raise ValueError("CrossFlow spatial valid mask must match target")
+        if spatial_valid_mask.dtype != torch.bool:
+            raise ValueError("CrossFlow spatial valid mask must be boolean")
+    if target.shape[0] < 2 or not bool(condition_drop_mask.any()):
+        return target, spatial_valid_mask
+
+    selector = condition_drop_mask[:, None, None]
+    exchanged_target = torch.where(
+        selector, torch.roll(target, shifts=-1, dims=0), target
+    )
+    exchanged_spatial = spatial_valid_mask
+    if spatial_valid_mask is not None:
+        exchanged_spatial = torch.where(
+            selector,
+            torch.roll(spatial_valid_mask, shifts=-1, dims=0),
+            spatial_valid_mask,
+        )
+    return exchanged_target, exchanged_spatial
+
+
 def _rank_zero() -> bool:
     return not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
 
@@ -200,11 +246,16 @@ def compute_model_training_objectives(
     time_config = config["time_sampling"]
     batch_size = image.shape[0]
     cfg_enabled = bool(config.get("cfg", {}).get("enabled", False))
+    cfg_method = config.get("cfg", {}).get("method", "standard")
     condition_drop_mask = None
     if cfg_enabled:
         condition_drop_mask = torch.rand(
             batch_size, device=image.device
         ) < float(config["cfg"]["dropout_prob"])
+        # A local batch of one has no different target. Keep training alive by
+        # treating it as conditional for CrossFlow, as specified by the config.
+        if cfg_method == "crossflow" and batch_size < 2:
+            condition_drop_mask = torch.zeros_like(condition_drop_mask)
         # Retained only for diagnostics/tests; all branches below receive this
         # exact tensor rather than drawing their own dropout decisions.
         adapter._last_condition_drop_mask = condition_drop_mask.detach().clone()
@@ -213,7 +264,7 @@ def compute_model_training_objectives(
     factor = config.get("model", {}).get("state_downsample_factor", 1)
     state_size = state_spatial_size(image, factor)
     ignore_index = config["loss"].get("ignore_index")
-    targets = prepare_state_targets(
+    original_targets = prepare_state_targets(
         target_full,
         num_classes=config["dataset"]["num_classes"],
         state_size=state_size,
@@ -221,6 +272,21 @@ def compute_model_training_objectives(
         mask_pixel_losses=config["loss"].get("mask_pixel_losses", False),
         spatial_valid_mask_full=spatial_valid_mask,
     )
+    targets = original_targets
+    if cfg_enabled and cfg_method == "crossflow":
+        flow_target, flow_spatial_valid_mask = crossflow_exchange_targets(
+            target_full, condition_drop_mask, spatial_valid_mask
+        )
+        targets = prepare_state_targets(
+            flow_target,
+            num_classes=config["dataset"]["num_classes"],
+            state_size=state_size,
+            ignore_index=ignore_index,
+            mask_pixel_losses=config["loss"].get("mask_pixel_losses", False),
+            spatial_valid_mask_full=flow_spatial_valid_mask,
+        )
+        adapter._last_cfg_target_original = target_full.detach().clone()
+        adapter._last_cfg_target_flow = flow_target.detach().clone()
     psd_masks = None
     if consistency_config["type"] == "psd":
         psd_masks = build_psd_valid_masks(
@@ -247,10 +313,10 @@ def compute_model_training_objectives(
     x0, source_stats = sample_prior(
         config,
         image,
-        targets.one_hot_state,
+        original_targets.one_hot_state,
         source,
-        target_full=targets.target_full,
-        valid_mask_full=targets.valid_mask_full,
+        target_full=original_targets.target_full,
+        valid_mask_full=original_targets.valid_mask_full,
         sample_state=not source_only_stage1,
         sampling_mode="training",
         optimizer_step=optimizer_step,
@@ -349,11 +415,7 @@ def compute_model_training_objectives(
     capture_debug_shapes = _debug_first_batch_enabled(adapter)
     if capture_debug_shapes:
         endpoint._debug_capture_shapes = True
-    image_feat = endpoint.encode_image(image)
-    if condition_drop_mask is not None:
-        image_feat = endpoint.condition_image_feature(
-            image_feat, condition_drop_mask
-        )
+    image_feat = encode_training_image(endpoint, image, condition_drop_mask)
     assert x0.shape == x1_state.shape == targets.one_hot_state.shape
     expected_image_size = (
         endpoint.expected_image_feature_size(image)
@@ -467,11 +529,9 @@ def compute_model_training_objectives(
             and image_feat.dtype != torch.float32
         ):
             with torch.autocast(device_type=image.device.type, enabled=False):
-                consistency_image_feat = endpoint.encode_image(image.float())
-                if condition_drop_mask is not None:
-                    consistency_image_feat = endpoint.condition_image_feature(
-                        consistency_image_feat, condition_drop_mask
-                    )
+                consistency_image_feat = encode_training_image(
+                    endpoint, image.float(), condition_drop_mask
+                )
         consistency_valid_mask = (
             psd_masks.psd_state if psd_masks is not None
             else targets.valid_mask_state

@@ -1,0 +1,34 @@
+# Resume the original ver5 experiment after 400 completed epochs.
+extends: cityscapes_256x512_800ep_rrdb_ver2.yaml
+
+experiment:
+  name: cityscapes_rrdb_resume400_align
+  # Change this directory for EVERY experiment to preserve previous results.
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/base_256x512_800ep_ver5_align_weight_0.3
+
+checkpoint:
+  resume: /home/igarashi_25/DFM/results/cityscapes/original/base_256x512_800ep_ver5/epoch_0400.pt
+  init_from: null
+  weights_from: null
+
+source:
+  supervision:
+    type: align
+    # Edit this weight (not the legacy source.align_weight).
+    weight: 0.30
+    active_epochs:
+      # ZERO-BASED: start=400 means displayed epoch 401.
+      # For displayed epoch E, set start=E-1 (e.g. 501 -> 500).
+      # Resuming epoch_0400.pt cannot replay epochs 1 through 400.
+      start: 400
+      # Exclusive zero-based end: end=800 includes displayed epoch 800.
+      end: 800
+
+training:
+  # Total epochs including the 400 already completed, not 800 extra epochs.
+  epochs: 800
+
+wandb:
+  # Give each comparison a descriptive name; each launch creates a new run.
+  name: cityscapes-rrdb-resume400-align
+  tags: [cityscapes, rrdb, resume400, align-ablation]

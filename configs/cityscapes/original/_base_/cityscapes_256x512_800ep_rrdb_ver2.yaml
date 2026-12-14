@@ -2,7 +2,7 @@ extends: cityscapes_256x512_800ep.yaml
 
 experiment:
   name: dfm_original_cityscapes_256x512_800ep_psd500
-  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/base_256x512_800ep_ver4
+  output_dir: /home/igarashi_25/DFM/results/cityscapes/original/base_256x512_800ep_ver5
   stage: joint_training
 
 model:
@@ -20,6 +20,91 @@ model:
     neck:
       type: none
       channels: 256
+
+source:
+  type: trainable_segformer
+  prior_type: image_gaussian
+  prior_noise_std: 1.0
+
+  backbone: segformer
+  segformer_variant: b1
+  segformer_decoder: custom
+  pretrained: true
+  checkpoint: null
+  freeze: false
+  detach_from_flow: false
+  freeze_encoder: false
+  decoder_channels: 256
+  input_already_normalized: true
+
+  learned_logvar: false
+  fixed_std: 1.0
+  variance_mode: channelwise
+  logvar_model:
+    mode: shared
+    backbone: segformer
+    segformer_variant: b0
+    segformer_decoder: custom
+    pretrained: true
+    freeze_encoder: false
+    decoder_channels: 128
+    input_already_normalized: false
+  variance_regularization:
+    enabled: false
+    target_std: 1.0
+    weight: 0.0
+    init_at_target: false
+
+  mu_tanh_scale: 0.0
+  representation: probability
+  void_channel_value: 0.0
+
+  use_loss_align: true
+  align_weight: 0.15
+  var_weight: 0.0
+  align_eps: 1.0e-8
+  supervision:
+    type: align
+    weight: 0.1
+    include_void: false
+    active_epochs:
+      start: 400
+      end: 800
+    weight_schedule:
+      type: fixed
+      initial: null
+      final: null
+      steps: null
+      unit: optimizer_step
+      start: 0
+      start_epoch: null
+      duration: null
+
+  model_id: null
+  diagnostics:
+    enabled: false
+    visualization: false
+    max_visualizations: 16
+    entropy_bins: 10
+
+  simplex_prior:
+    training:
+      lambda: 0.8
+      temperature: 1.0
+      dirichlet_alpha: 1.0
+    inference:
+      lambda: 0.8
+      temperature: 1.0
+      dirichlet_alpha: 1.0
+
+  bounded_gaussian:
+    amplitude: 1.0
+    temperature: 1.0
+    variance:
+      type: fixed
+      rho: 0.0
+      normalization: rank
+      eps: 1.0e-8
 
 training:
   checkpoint_interval_epochs: 100
